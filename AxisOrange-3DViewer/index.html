@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AxisOrange 3D Viewer</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <style>
+    :root {
+      --bg: #f4f2ee;
+      --panel: #ffffff;
+      --text: #1d1d1f;
+      --muted: #6b6b70;
+      --border: #e2dfd8;
+      --accent: #f26a21;
+      --accent-text: #ffffff;
+      --ok: #2e9d57;
+      --warn: #c98a12;
+      --scene-bg: #ebe8e2;
+      --grid: #cfcac0;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #161618;
+        --panel: #1f1f22;
+        --text: #ececef;
+        --muted: #9a9aa2;
+        --border: #2f2f34;
+        --scene-bg: #1b1b1e;
+        --grid: #34343a;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: grid;
+      grid-template-columns: 1fr 320px;
+      height: 100vh;
+    }
+    #scene { position: relative; min-height: 0; }
+    #scene canvas { display: block; width: 100%; height: 100%; }
+    #overlay {
+      position: absolute; left: 16px; top: 16px;
+      font-size: 12px; color: var(--muted);
+      pointer-events: none;
+    }
+    aside {
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      padding: 20px;
+      overflow-y: auto;
+      display: flex; flex-direction: column; gap: 18px;
+    }
+    h1 { font-size: 17px; margin: 0; }
+    h1 span { color: var(--accent); }
+    h2 {
+      font-size: 11px; font-weight: 600; letter-spacing: .06em;
+      text-transform: uppercase; color: var(--muted); margin: 0 0 8px;
+    }
+    .status { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-top: 6px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .dot.on { background: var(--ok); }
+    .dot.wait { background: var(--warn); }
+    button {
+      font: inherit; width: 100%;
+      padding: 9px 12px; border-radius: 8px;
+      border: 1px solid var(--border);
+      background: transparent; color: var(--text);
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { border-color: var(--muted); }
+    button:disabled { opacity: .45; cursor: default; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+    .stack { display: flex; flex-direction: column; gap: 8px; }
+    .hint { font-size: 12px; color: var(--muted); margin: 0; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    td { padding: 3px 0; }
+    td:first-child { color: var(--muted); width: 64px; }
+    td.num { text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+    .btns { display: flex; gap: 8px; }
+    .btn-ind {
+      flex: 1; text-align: center; padding: 6px 0; border-radius: 6px;
+      border: 1px solid var(--border); color: var(--muted); font-size: 12px;
+    }
+    .btn-ind.down { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+    label.check { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+    #error { color: #d0453a; font-size: 12px; margin: 0; }
+    @media (max-width: 760px) {
+      body { grid-template-columns: 1fr; grid-template-rows: 55vh auto; height: auto; }
+      aside { border-left: 0; border-top: 1px solid var(--border); padding: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <div id="scene"><div id="overlay"></div></div>
+
+  <aside>
+    <div>
+      <h1><span>Axis</span>Orange 3D Viewer</h1>
+      <div class="status"><div class="dot" id="statusDot"></div><span id="statusText">Not connected</span></div>
+    </div>
+
+    <div class="stack">
+      <button class="primary" id="connectBtn">Connect to M5Stick</button>
+      <button id="disconnectBtn" disabled>Disconnect</button>
+      <button id="demoBtn">Demo mode (no device)</button>
+      <p class="hint">Pair the stick over Bluetooth first, then choose the port named AxisOrange (or ESP32SPP). Chrome or Edge only.</p>
+      <p id="error"></p>
+    </div>
+
+    <div class="stack">
+      <h2>Orientation</h2>
+      <button id="zeroBtn">Reset heading</button>
+      <button id="gyroBtn" disabled>Calibrate gyro offset</button>
+      <p class="hint">Reset heading turns the model to face you; the stick has no compass, so heading drifts over time. Keep the stick still on a table while calibrating (screen turns green).</p>
+      <label class="check"><input type="checkbox" id="axesToggle" /> Show sensor axes (X red, Y green, Z blue)</label>
+    </div>
+
+    <div>
+      <h2>Live data</h2>
+      <table>
+        <tr><td>Roll</td><td class="num" id="roll">–</td></tr>
+        <tr><td>Pitch</td><td class="num" id="pitch">–</td></tr>
+        <tr><td>Yaw</td><td class="num" id="yaw">–</td></tr>
+        <tr><td>Quat</td><td class="num" id="quat">–</td></tr>
+        <tr><td>Acc (g)</td><td class="num" id="acc">–</td></tr>
+        <tr><td>Gyro (°/s)</td><td class="num" id="gyro">–</td></tr>
+        <tr><td>Rate</td><td class="num" id="rate">–</td></tr>
+      </table>
+    </div>
+
+    <div>
+      <h2>Buttons</h2>
+      <div class="btns">
+        <div class="btn-ind" id="btnA">A</div>
+        <div class="btn-ind" id="btnB">B</div>
+        <div class="btn-ind" id="btnC">C</div>
+      </div>
+    </div>
+  </aside>
+
+  <script>
+    // ---------- Protocol (see AxisOrange src/session) ----------
+    const TYPE_IMU = 0x0001, LEN_IMU = 44;
+    const TYPE_BTN = 0x0002, LEN_BTN = 5;
+    const CMD_GYRO_OFFSET = 0x8001;
+    const HEADER_LEN = 4;
+
+    // ---------- State ----------
+    const target = new THREE.Quaternion();      // latest orientation from device (earth frame)
+    const headingOffset = new THREE.Quaternion(); // yaw removed by "Reset heading"
+    let needsHeadingReset = true;
+    let port = null, reader = null, writer = null;
+    let demoTimer = null;
+    let packetTimes = [];
+
+    const $ = (id) => document.getElementById(id);
+    const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+    // ---------- Scene ----------
+    const sceneEl = $("scene");
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    sceneEl.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+    camera.position.set(0, 5.5, 12);
+    camera.lookAt(0, 0.4, 0);
+
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x88837a, 0.75));
+    const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+    sun.position.set(4, 9, 6);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(1024, 1024);
+    sun.shadow.camera.left = sun.shadow.camera.bottom = -6;
+    sun.shadow.camera.right = sun.shadow.camera.top = 6;
+    scene.add(sun);
+
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(40, 40),
+      new THREE.ShadowMaterial({ opacity: 0.18 })
+    );
+    floor.rotation.x = -Math.PI / 2;
+    floor.position.y = -3;
+    floor.receiveShadow = true;
+    scene.add(floor);
+    const grid = new THREE.GridHelper(40, 40);
+    grid.position.y = -2.99;
+    scene.add(grid);
+
+    // Earth frame from the IMU filter is Z-up; three.js is Y-up.
+    const earth = new THREE.Group();
+    earth.rotation.x = -Math.PI / 2;
+    earth.position.y = 0.4;
+    scene.add(earth);
+
+    // M5StickC Plus, built in sensor coordinates (1 unit = 10 mm):
+    // X across the short side, Y along the long side towards the top, Z out of the screen.
+    const stick = new THREE.Group();
+    earth.add(stick);
+
+    function screenTexture() {
+      const c = document.createElement("canvas");
+      c.width = 270; c.height = 480;
+      const g = c.getContext("2d");
+      g.fillStyle = "#0b0f1a"; g.fillRect(0, 0, c.width, c.height);
+      g.save();
+      g.translate(c.width / 2, c.height / 2);
+      g.rotate(-Math.PI / 2);
+      g.fillStyle = "#ffffff";
+      g.font = "600 44px -apple-system, Helvetica, sans-serif";
+      g.textAlign = "center"; g.textBaseline = "middle";
+      g.fillText("AxisOrange", 0, 0);
+      g.restore();
+      const t = new THREE.CanvasTexture(c);
+      t.anisotropy = 4;
+      return t;
+    }
+
+    const W = 2.4, H = 4.8, D = 1.35;
+    const orange = new THREE.MeshStandardMaterial({ color: 0xf26a21, roughness: 0.55 });
+    const body = new THREE.Mesh(new THREE.BoxGeometry(W, H, D), orange);
+    body.castShadow = true;
+    stick.add(body);
+
+    const screen = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.55, 2.6),
+      new THREE.MeshStandardMaterial({ map: screenTexture(), roughness: 0.25, emissive: 0x222233, emissiveIntensity: 0.4 })
+    );
+    screen.position.set(0, 0.75, D / 2 + 0.005);
+    stick.add(screen);
+
+    const btnMat = new THREE.MeshStandardMaterial({ color: 0xdedede, roughness: 0.6 });
+    const buttonA = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.75, 0.15), btnMat);
+    buttonA.position.set(0, -1.45, D / 2 + 0.06);
+    stick.add(buttonA);
+
+    const usb = new THREE.Mesh(
+      new THREE.BoxGeometry(0.9, 0.05, 0.35),
+      new THREE.MeshStandardMaterial({ color: 0x222222 })
+    );
+    usb.position.set(0, -H / 2 - 0.02, 0);
+    stick.add(usb);
+
+    const axes = new THREE.AxesHelper(3.2);
+    axes.visible = false;
+    stick.add(axes);
+
+    function applyTheme() {
+      scene.background = new THREE.Color(css("--scene-bg"));
+      const gc = new THREE.Color(css("--grid"));
+      grid.material.color = gc;
+      grid.material.vertexColors = false;
+      grid.material.opacity = 0.7;
+      grid.material.transparent = true;
+    }
+    applyTheme();
+    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
+
+    function resize() {
+      const w = sceneEl.clientWidth, h = sceneEl.clientHeight;
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    }
+    new ResizeObserver(resize).observe(sceneEl);
+    resize();
+
+    // ---------- Orientation handling ----------
+    // Yaw of a Z-up quaternion, about the earth Z axis.
+    function yawOf(q) {
+      return Math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z));
+    }
+    function resetHeading() {
+      // Remove current yaw so the stick's top points away from the viewer.
+      headingOffset.setFromAxisAngle(new THREE.Vector3(0, 0, 1), -yawOf(target));
+      needsHeadingReset = false;
+    }
+
+    function onOrientation(qw, qx, qy, qz) {
+      target.set(qx, qy, qz, qw).normalize();
+      if (needsHeadingReset) resetHeading();
+    }
+
+    const shown = new THREE.Quaternion();
+    function animate() {
+      const goal = headingOffset.clone().multiply(target);
+      shown.slerp(goal, 0.35);
+      stick.quaternion.copy(shown);
+      renderer.render(scene, camera);
+      requestAnimationFrame(animate);
+    }
+    animate();
+
+    // ---------- Readouts ----------
+    const f = (v, d = 2) => (v >= 0 ? " " : "") + v.toFixed(d);
+    function showImu(ax, ay, az, gx, gy, gz, qw, qx, qy, qz) {
+      const q = headingOffset.clone().multiply(new THREE.Quaternion(qx, qy, qz, qw));
+      // ZYX Euler for a Z-up frame
+      const roll = Math.atan2(2 * (q.w * q.x + q.y * q.z), 1 - 2 * (q.x * q.x + q.y * q.y));
+      const pitch = Math.asin(Math.max(-1, Math.min(1, 2 * (q.w * q.y - q.z * q.x))));
+      const yaw = yawOf(q);
+      const deg = (r) => f(r * 180 / Math.PI, 1) + "°";
+      $("roll").textContent = deg(roll);
+      $("pitch").textContent = deg(pitch);
+      $("yaw").textContent = deg(yaw);
+      $("quat").textContent = [qw, qx, qy, qz].map((v) => f(v)).join(" ");
+      $("acc").textContent = [ax, ay, az].map((v) => f(v)).join(" ");
+      $("gyro").textContent = [gx, gy, gz].map((v) => f(v, 0)).join(" ");
+
+      const now = performance.now();
+      packetTimes.push(now);
+      while (packetTimes.length && now - packetTimes[0] > 1000) packetTimes.shift();
+      $("rate").textContent = packetTimes.length + " Hz";
+    }
+    function showButtons(bits) {
+      $("btnA").classList.toggle("down", (bits & 0x01) !== 0);
+      $("btnB").classList.toggle("down", (bits & 0x02) !== 0);
+      $("btnC").classList.toggle("down", (bits & 0x04) !== 0);
+    }
+
+    function setStatus(text, state) {
+      $("statusText").textContent = text;
+      $("statusDot").className = "dot" + (state ? " " + state : "");
+    }
+
+    // ---------- Packet parser ----------
+    let buf = new Uint8Array(0);
+    function feed(chunk) {
+      const merged = new Uint8Array(buf.length + chunk.length);
+      merged.set(buf); merged.set(chunk, buf.length);
+      buf = merged;
+
+      let i = 0;
+      while (buf.length - i >= HEADER_LEN) {
+        const view = new DataView(buf.buffer, buf.byteOffset + i);
+        const type = view.getUint16(0, true);
+        const len = view.getUint16(2, true);
+        const valid = (type === TYPE_IMU && len === LEN_IMU) || (type === TYPE_BTN && len === LEN_BTN);
+        if (!valid) { i++; continue; }            // resync on garbage
+        if (buf.length - i < HEADER_LEN + len) break;
+
+        const d = new DataView(buf.buffer, buf.byteOffset + i + HEADER_LEN, len);
+        if (type === TYPE_IMU) {
+          const r = (k) => d.getFloat32(4 + k * 4, true);
+          const [ax, ay, az, gx, gy, gz, qw, qx, qy, qz] = [0,1,2,3,4,5,6,7,8,9].map(r);
+          onOrientation(qw, qx, qy, qz);
+          showImu(ax, ay, az, gx, gy, gz, qw, qx, qy, qz);
+        } else {
+          showButtons(d.getUint8(4));
+        }
+        i += HEADER_LEN + len;
+      }
+      buf = buf.slice(i);
+    }
+
+    // ---------- Web Serial ----------
+    async function connect() {
+      $("error").textContent = "";
+      if (!("serial" in navigator)) {
+        $("error").textContent = "This browser has no Web Serial support. Open this page in Chrome or Edge.";
+        return;
+      }
+      stopDemo();
+      try {
+        port = await navigator.serial.requestPort();
+        setStatus("Opening port…", "wait");
+        await port.open({ baudRate: 115200 });
+      } catch (e) {
+        setStatus("Not connected");
+        if (e.name !== "NotFoundError") $("error").textContent = e.message;
+        port = null;
+        return;
+      }
+      writer = port.writable.getWriter();
+      setStatus("Connected, waiting for data", "wait");
+      $("connectBtn").disabled = true;
+      $("disconnectBtn").disabled = false;
+      $("gyroBtn").disabled = false;
+      needsHeadingReset = true;
+      readLoop();
+    }
+
+    async function readLoop() {
+      let gotData = false;
+      try {
+        reader = port.readable.getReader();
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) {
+            if (!gotData) { gotData = true; setStatus("Streaming", "on"); }
+            feed(value);
+          }
+        }
+      } catch (e) {
+        $("error").textContent = "Connection lost: " + e.message;
+      } finally {
+        await disconnect();
+      }
+    }
+
+    async function disconnect() {
+      try { if (reader) { await reader.cancel(); reader.releaseLock(); } } catch (_) {}
+      try { if (writer) writer.releaseLock(); } catch (_) {}
+      try { if (port) await port.close(); } catch (_) {}
+      reader = writer = port = null;
+      buf = new Uint8Array(0);
+      packetTimes = [];
+      $("rate").textContent = "–";
+      setStatus("Not connected");
+      $("connectBtn").disabled = false;
+      $("disconnectBtn").disabled = true;
+      $("gyroBtn").disabled = true;
+    }
+
+    async function calibrateGyro() {
+      if (!writer) return;
+      const cmd = new DataView(new ArrayBuffer(HEADER_LEN));
+      cmd.setUint16(0, CMD_GYRO_OFFSET, true);
+      cmd.setUint16(2, 0, true);
+      try {
+        await writer.write(new Uint8Array(cmd.buffer));
+        setStatus("Calibrating gyro, keep still…", "wait");
+        // The firmware pauses IMU packets during calibration; status flips back on the next packet.
+        const resume = setInterval(() => {
+          if (packetTimes.length) { setStatus("Streaming", "on"); clearInterval(resume); }
+        }, 300);
+        packetTimes = [];
+      } catch (e) {
+        $("error").textContent = "Could not send command: " + e.message;
+      }
+    }
+
+    // ---------- Demo mode ----------
+    function startDemo() {
+      if (port) return;
+      if (demoTimer) { stopDemo(); return; }
+      needsHeadingReset = true;
+      setStatus("Demo mode", "on");
+      $("demoBtn").textContent = "Stop demo";
+      const t0 = performance.now();
+      demoTimer = setInterval(() => {
+        const t = (performance.now() - t0) / 1000;
+        const e = new THREE.Euler(0.6 * Math.sin(t * 0.9), 0.5 * Math.sin(t * 0.6 + 1), 0.8 * Math.sin(t * 0.35), "ZYX");
+        const q = new THREE.Quaternion().setFromEuler(e);
+        const g = new THREE.Vector3(0, 0, 1).applyQuaternion(q.clone().invert());
+        onOrientation(q.w, q.x, q.y, q.z);
+        showImu(g.x, g.y, g.z, 0, 0, 0, q.w, q.x, q.y, q.z);
+        showButtons(Math.sin(t * 2) > 0.9 ? 1 : 0);
+      }, 40);
+    }
+    function stopDemo() {
+      if (!demoTimer) return;
+      clearInterval(demoTimer);
+      demoTimer = null;
+      $("demoBtn").textContent = "Demo mode (no device)";
+      showButtons(0);
+      setStatus("Not connected");
+    }
+
+    // ---------- Wiring ----------
+    $("connectBtn").onclick = connect;
+    $("disconnectBtn").onclick = disconnect;
+    $("demoBtn").onclick = startDemo;
+    $("zeroBtn").onclick = resetHeading;
+    $("gyroBtn").onclick = calibrateGyro;
+    $("axesToggle").onchange = (e) => { axes.visible = e.target.checked; };
+    if ("serial" in navigator) {
+      navigator.serial.addEventListener("disconnect", (e) => { if (e.target === port) disconnect(); });
+    }
+    $("overlay").textContent = "Tilt the stick and the model follows. Reset heading if it drifts.";
+  </script>
+</body>
+</html>
