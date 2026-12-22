@@ -16,10 +16,16 @@ How it works (the method from github.com/xioTechnologies/Gait-Tracking):
      end is drift, and it's removed, spread evenly over the movement. Then the
      tilt is re-levelled from gravity too.
 
-So: move the stick, then hold it still for a moment. While it's moving you see
-a live estimate (orange). When it stops, that movement is corrected and added
-to the blue trail. Short moves with a stop at the end are the most accurate;
-long moves without stopping drift more.
+  4. In longer movements without a stop (e.g. reps), every change of direction
+     is used the same way: at the top and bottom of a rep the speed along that
+     axis is really 0 for an instant, so the drift is measured there, removed,
+     and predicted forward (see _live_step). So it keeps tracking non-stop
+     back-and-forth movement instead of drifting away.
+
+While it's moving you see a live estimate (orange). When it stops, that
+movement is corrected and added to the blue trail. Short moves with a stop at
+the end are the most accurate; back-and-forth movement is good to several cm;
+long one-way movement without stopping still drifts.
 
 Room axes: "forward" is the way the top of the stick (the end away from the
 USB port) pointed, level with the floor, when it calibrated. "Up" is up.
@@ -32,7 +38,8 @@ Live (close the Arduino Serial Monitor / Chrome / bar_tracker.py first):
     python3 imu_tracker_3d.py
   Put the stick down still for a second to calibrate, then move it around.
   Keys in the window: z = re-zero (start again from here), c = clear the trail,
-  scroll or +/- = zoom, f = fit the whole trail. The view follows the stick.
+  scroll or +/- = zoom, f = fit the whole trail, x = swap the side of the 2D
+  bar path view (right/up or forward/up). The views follow the stick.
   Button A on the stick also re-zeros.
   Everything received is saved in recordings/ (next to this script).
 
@@ -82,8 +89,20 @@ STILL_GYRO_PEAK = 20.0 # deg/s, and no reading above this
 STILL_ACC_STD = 0.015  # g, total acceleration barely changing...
 STILL_ACC_G = 0.04     # g, ...and on average within this of 1 g (only gravity)
 LEAD_S = 0.10         # a move is taken to start this much before it was noticed
-PREVIEW_RAW_S = 2.0   # live preview: plain integration for this long, then filtered (see _live_step)
-PREVIEW_HP_HZ = 0.3   # high-pass cut-off for the filtered part of the live preview
+BIAS_STILL_S = 1.0    # s: whenever it's been still this long, the gyro offset is measured again. The offset
+                      # shifts as the chip warms up or after hard spinning, which makes the tilt slowly go wrong.
+BIAS_STILL_STD = 1.5  # deg/s: ...as long as the gyro is this steady (not a shaky hand)
+# ---- Turnarounds: correcting drift while it's still moving (see _live_step) ----
+KNOT_AFTER_S = 3.0    # s, only look for turnarounds in moves longer than this (shorter ones are corrected
+                      # when they stop, which is more accurate for a single move). Then the whole move is checked.
+KNOT_WIN_S = 1.6      # s, turnarounds are found by comparing the velocity with its average over this long
+                      # (centred on it), so each one is confirmed half of this after it happens
+KNOT_MIN_V = 0.08     # m/s, it must have moved at least this fast along an axis since the last turnaround...
+KNOT_MIN_S = 0.3      # s, ...and for at least this long, before a change of direction counts
+KNOT_QUIET_V = 0.1    # m/s, at a turnaround, axes that have hardly moved (slower than this) are treated as stopped too
+RATE_BLEND = 0.3      # how much each turnaround updates the predicted drift (1 = only trust the newest)
+MAX_DRIFT_RATE = 0.5  # m/s^2, ignore drift estimates bigger than this (a missed or false turnaround)
+GLIDE_S = 0.25        # s, when a correction moves the dot, it glides there over about this long instead of jumping
 
 LONG_MOVE_S = 5.0     # moves longer than this without a stop get a "probably drifted" warning
 
@@ -139,6 +158,8 @@ class Tracker3D:
         self.recent_acc = deque(maxlen=int(STILL_S * rate))
         self.win_gyro = deque(maxlen=int(STILL_WIN_S * rate))  # for the backup still check
         self.win_acc = deque(maxlen=int(STILL_WIN_S * rate))
+        self.still_gyro = deque(maxlen=int(BIAS_STILL_S * rate))  # raw gyro while still, to re-measure the offset
+        self.rezero_at = None        # sample where z / button A was pressed during a move (see rezero)
         self.t_prev_us = None
         self.t = 0.0
         self.h = History(8)
@@ -146,15 +167,16 @@ class Tracker3D:
         self.last_move_end = -1
         self.move_start = 0
         self.quiet = 0.0
-        self.v_live = np.zeros(3)    # live (uncorrected) velocity while moving
-        self.v_hp, self.p_int, self.p_hp, self.p_start, self.p_raw = (np.zeros(3) for _ in range(5))  # live preview
-        self.live_t, self.handover = 0.0, None
-        self.p_live = np.zeros(3)
-        self.live_path = []
+        self.p_start = np.zeros(3)   # where the current move started
+        self.p_live = np.zeros(3)    # live position while moving
+        self.v_now = np.zeros(3)     # live (drift-corrected) velocity while moving
+        self.live_path = []          # positions during the current move (revised at each turnaround)
+        self._reset_move_state()
         self.R = np.eye(3)           # orientation: stick axes -> room axes
         self.F = np.eye(3)           # room axes -> display axes (right, forward, up)
         self.origin = np.zeros(3)    # subtracted from positions (z key)
         self.trail_start = 0
+        self.glide = np.zeros(3)     # display only: what's left of the last correction's jump (fades to 0)
         self.moves = 0
 
     # ---------- Input ----------
@@ -172,6 +194,8 @@ class Tracker3D:
             return
 
         self.t += dt
+        self.glide *= math.exp(-dt / GLIDE_S)
+        gyro_raw = gyro
         gyro = self.bias.update(gyro - self.gyro_bias)  # Fusion keeps fine-tuning the bias when still
         acc = acc * self.acc_scale
 
@@ -198,33 +222,39 @@ class Tracker3D:
                 # A move started. It probably began a moment before we noticed.
                 self.state = "moving"
                 self.quiet = 0.0
+                self.still_gyro.clear()
                 self.move_start = max(i - int(LEAD_S * self.rate), self.last_move_end + 1, 0)
                 self.done = self.move_start - 1
                 self.p_start = H[self.done, PX:PZ + 1].copy() if self.done >= 0 else np.zeros(3)
                 self.p_live = self.p_start.copy()
-                self.v_live = np.zeros(3)
-                self.v_hp = np.zeros(3)
-                self.p_int = np.zeros(3)
-                self.p_hp = np.zeros(3)
-                self.p_raw = np.zeros(3)
-                self.live_t = 0.0
-                self.handover = None
-                self.live_path = []
+                self._reset_move_state()
                 for k in range(self.move_start, i + 1):
                     self._live_step(H[k])
             else:
                 if i > 0:
                     H[i, PX:PZ + 1] = H[i - 1, PX:PZ + 1]  # still: position doesn't change
                 self.done = i
+                self._remeasure_gyro_offset(gyro_raw)
         else:  # moving
             self._live_step(H[i])
             moving_for = H[i, T] - H[self.move_start, T]
-            slow = np.linalg.norm(self.v_live) < STILL_MAX_V + DRIFT_ALLOW * moving_for
+            slow = np.linalg.norm(self.v_now) < STILL_MAX_V + DRIFT_ALLOW * moving_for
             self.quiet = self.quiet + dt if (not moving_now and slow) else 0.0
             if self.quiet >= STILL_S or self._window_still(i):
                 self._finish_move(self.move_start, i)
                 self._level_from_gravity()
                 self.state = "still"
+
+    def _remeasure_gyro_offset(self, gyro_raw):
+        """Still for BIAS_STILL_S and the gyro is steady: whatever it reads now is its offset."""
+        self.still_gyro.append(gyro_raw)
+        if len(self.still_gyro) < self.still_gyro.maxlen:
+            return
+        g = np.array(self.still_gyro)
+        if (g.std(axis=0) < BIAS_STILL_STD).all():
+            self.gyro_bias = g.mean(axis=0)
+            self.bias.set_offset(np.zeros(3))  # Fusion's own fine-tuning starts again from here
+        self.still_gyro.clear()
 
     def _window_still(self, i):
         """Backup still check over the last STILL_WIN_S, all of it since the move began."""
@@ -235,35 +265,113 @@ class Tracker3D:
         return (g.mean() < STILL_GYRO_MEAN and g.max() < STILL_GYRO_PEAK
                 and a.std() < STILL_ACC_STD and abs(a.mean() - 1) < STILL_ACC_G)
 
-    def _live_step(self, row):
-        dt = row[DT]
-        v_before = self.v_live.copy()
-        self.v_live += row[AX:AZ + 1] * dt  # uncorrected velocity (used to decide when it's stopped)
+    def _reset_move_state(self):
+        self.mv_n = 0
+        self.mv_t = np.zeros(1024)          # time since the move started, per sample
+        self.mv_dt = np.zeros(1024)
+        self.mv_vraw = np.zeros((1024, 3))  # uncorrected velocity per sample
+        self.mv_path = np.zeros((1024, 3))  # position per sample (revised at each turnaround)
+        self.live_path = self.mv_path[:0]
+        self.v_raw = np.zeros(3)
+        self.v_now = np.zeros(3)
+        self.knot = np.zeros(3, int)        # per axis: sample (in this move) of the last turnaround
+        self.drift0 = np.zeros(3)           # per axis: drift in the velocity at that turnaround
+        self.drift_rate = np.zeros(3)       # per axis: how fast the drift is growing (m/s^2), predicted
+        self.peak = np.zeros(3)             # per axis: biggest detrended speed since the last turnaround
+        self.vd_prev = np.zeros(3)
+        self.scan = 0                       # next sample to check for a turnaround
+        self.turnarounds = 0
 
-        # ---- Live preview for the screen only ----
-        # Plain integration is accurate for the first couple of seconds, but then
-        # "falls" away: any small error in the acceleration keeps adding speed.
-        # So after PREVIEW_RAW_S we switch to Oscillatory-Motion-Tracking's
-        # approach (high-pass filter the velocity, integrate, high-pass filter the
-        # position). That bleeds the drift away, so the dot still follows the
-        # stick's movements but can't run off (it also shrinks slow movements,
-        # which is why it isn't used from the start). When the stick stops, the
-        # properly corrected move replaces the preview.
-        self.p_raw += self.v_live * dt
-        tau = 1 / (2 * math.pi * PREVIEW_HP_HZ)
-        alpha = tau / (tau + dt)
-        self.v_hp = alpha * (self.v_hp + self.v_live - v_before)
-        p_int_before = self.p_int.copy()
-        self.p_int += self.v_hp * dt
-        self.p_hp = alpha * (self.p_hp + self.p_int - p_int_before)
-        self.live_t += dt
-        if self.live_t <= PREVIEW_RAW_S:
-            self.p_live = self.p_start + self.p_raw
-        else:
-            if self.handover is None:  # carry on from where plain integration got to
-                self.handover = self.p_raw - self.p_hp
-            self.p_live = self.p_start + self.handover + self.p_hp
-        self.live_path.append(self.p_live.copy())
+    def _live_step(self, row):
+        """One sample while moving.
+
+        Plain integration drifts: small errors in the acceleration keep adding up
+        in the velocity. But every time the stick changes direction along an
+        axis (the top and bottom of a rep, say), its speed along that axis is
+        really 0 for an instant, so the velocity left over there is the drift.
+
+        To spot those turnarounds without being fooled by the drift itself, the
+        velocity is compared with its own average over the KNOT_WIN_S around it:
+        drift is slow, so it's in the average too and cancels out, while the
+        back-and-forth movement doesn't. Where the difference changes sign, the
+        stick turned round. That needs the samples after it too, so each
+        turnaround is confirmed half a window late.
+
+        At each turnaround the stretch since the previous one is corrected (the
+        drift spread evenly over it, as at a stop) and the drift is predicted
+        forward from how fast it was growing. Between turnarounds it's plain
+        integration minus that prediction, so it follows the stick without
+        being pulled back. When the stick stops, the last stretch is corrected
+        the same way (a stop is a turnaround on every axis).
+        """
+        if self.mv_n == len(self.mv_t):  # grow the buffers
+            for name in ("mv_t", "mv_dt", "mv_vraw", "mv_path"):
+                old = getattr(self, name)
+                new = np.zeros((len(old) * 2,) + old.shape[1:])
+                new[:len(old)] = old
+                setattr(self, name, new)
+        j = self.mv_n
+        dt = row[DT]
+        t = self.mv_t[j - 1] + dt if j else 0.0
+        self.v_raw = self.v_raw + row[AX:AZ + 1] * dt
+        self.mv_t[j], self.mv_dt[j], self.mv_vraw[j] = t, dt, self.v_raw
+        self.v_now = self.v_raw - self.drift0 - self.drift_rate * (t - self.mv_t[self.knot])
+        p = self.mv_path[j - 1] if j else self.p_start
+        self.mv_path[j] = p + self.v_now * dt
+        self.mv_n = j + 1
+
+        # Look for turnarounds (half a window back, so the window around them is complete)
+        half = int(KNOT_WIN_S * self.rate / 2)
+        if t >= KNOT_AFTER_S:
+            self.scan = max(self.scan, half)
+            while self.scan <= j - half:
+                self._check_turnaround(self.scan, half)
+                self.scan += 1
+
+        self.live_path = self.mv_path[:self.mv_n]
+        self.p_live = self.mv_path[self.mv_n - 1].copy()
+
+    def _check_turnaround(self, c, half):
+        """Did the stick turn round, along any axis, at sample c of this move?"""
+        vd = self.mv_vraw[c] - self.mv_vraw[c - half:c + half + 1].mean(axis=0)
+        since = self.mv_t[c] - self.mv_t[self.knot]
+        self.peak = np.maximum(self.peak, np.abs(vd))
+        turned = [k for k in range(3)
+                  if self.vd_prev[k] * vd[k] < 0 and self.peak[k] > KNOT_MIN_V and since[k] >= KNOT_MIN_S]
+        self.vd_prev = vd
+        if turned:
+            # Axes that have hardly moved since their last turnaround are taken as stopped too
+            quiet = [k for k in range(3)
+                     if k not in turned and self.peak[k] < KNOT_QUIET_V and since[k] >= KNOT_MIN_S]
+            self._turnaround(c, turned + quiet, predict=True)
+            self.turnarounds += 1
+
+    def _turnaround(self, j, axes, predict):
+        """The stick's velocity along these axes was 0 at sample j of this move: correct everything since the last one."""
+        n = self.mv_n
+        before = self.mv_path[n - 1].copy()
+        t, dt, vraw, path = self.mv_t[:n], self.mv_dt[:n], self.mv_vraw[:n], self.mv_path[:n]
+        for k in axes:
+            a = self.knot[k]
+            d_end = vraw[j, k]  # the true speed is 0 here, so this is all drift
+            span = t[j] - t[a]
+            seg_rate = (d_end - self.drift0[k]) / span if span > 0 else 0.0
+            if predict and abs(seg_rate) < MAX_DRIFT_RATE:
+                self.drift_rate[k] = (1 - RATE_BLEND) * self.drift_rate[k] + RATE_BLEND * seg_rate
+            # last turnaround -> this one: drift goes evenly from drift0 to d_end
+            frac = (t[a:j + 1] - t[a]) / span if span > 0 else np.zeros(j - a + 1)
+            drift = np.empty(n - a)
+            drift[:j - a + 1] = self.drift0[k] + (d_end - self.drift0[k]) * frac
+            # after this one (samples not confirmed yet): predicted
+            drift[j - a + 1:] = d_end + self.drift_rate[k] * (t[j + 1:] - t[j])
+            v = vraw[a:, k] - drift
+            path[a + 1:, k] = path[a, k] + np.cumsum(v[1:] * dt[a + 1:])
+            self.drift0[k] = d_end
+            self.knot[k] = j
+            self.peak[k] = 0.0
+        self.v_now = vraw[n - 1] - self.drift0 - self.drift_rate * (t[n - 1] - t[self.knot])
+        self.glide += before - path[n - 1]  # so the dot glides to the corrected position instead of jumping
+        self.p_live = path[n - 1].copy()
 
     # ---------- Calibration ----------
 
@@ -317,15 +425,18 @@ class Tracker3D:
 
     def _finish_move(self, s, e):
         H = self.h.a
-        dt = H[s:e + 1, DT]
-        v = np.cumsum(H[s:e + 1, AX:AZ + 1] * dt[:, None], axis=0)  # velocity, with drift
-        t = np.cumsum(dt)
-        # The stick was still at both ends, so velocity must be 0 there. Whatever
-        # is left is drift: remove it, assuming it built up evenly over time.
-        frac = (t - t[0]) / (t[-1] - t[0]) if t[-1] > t[0] else np.zeros_like(t)
-        v = v - v[0] - (v[-1] - v[0]) * frac[:, None]
-        p0 = H[s - 1, PX:PZ + 1] if s > 0 else np.zeros(3)
-        H[s:e + 1, PX:PZ + 1] = p0 + np.cumsum(v * dt[:, None], axis=0)
+        # The stick is still at the end, so its velocity is 0 on every axis:
+        # correct the last stretch on each axis, back to its last turnaround.
+        self._turnaround(self.mv_n - 1, [0, 1, 2], predict=False)
+        p0 = self.p_start
+        H[s:e + 1, PX:PZ + 1] = self.mv_path[:e - s + 1]
+        if self.rezero_at is not None:
+            # z / button A was pressed during this move. Zero is where the stick was at that
+            # moment, now that the move has been corrected (the live estimate was a guess).
+            if s <= self.rezero_at <= e:
+                self.origin = H[self.rezero_at, PX:PZ + 1].copy()
+            self.rezero_at = None
+        t = self.mv_t[:e - s + 1] + self.mv_dt[0]
         self.done = self.last_move_end = e
         self.moves += 1
 
@@ -360,7 +471,10 @@ class Tracker3D:
     # ---------- For the display ----------
 
     def rezero(self):
+        self.glide = np.zeros(3)
         self.origin = self.current_position()[0] + self.origin
+        # If it's moving, this spot is only the live estimate: fix it once the move is corrected
+        self.rezero_at = self.h.n - 1 if self.state == "moving" else None
         self.clear_trail()
         print("Re-zeroed: this is now (0, 0, 0).")
 
@@ -374,9 +488,9 @@ class Tracker3D:
     def current_position(self):
         """(position, is_live_estimate)"""
         if self.state == "moving":
-            return self.p_live - self.origin, True
+            return self.p_live + self.glide - self.origin, True
         if self.done >= 0:
-            return self.h.a[self.done, PX:PZ + 1] - self.origin, False
+            return self.h.a[self.done, PX:PZ + 1] + self.glide - self.origin, False
         return np.zeros(3), False
 
     def stick_axes(self):
@@ -395,8 +509,8 @@ class View:
         for name, key in (("keymap.fullscreen", "f"), ("keymap.back", "c")):
             if key in plt.rcParams[name]:
                 plt.rcParams[name] = [k for k in plt.rcParams[name] if k != key]
-        self.fig = plt.figure(figsize=(8, 8))
-        self.ax = self.fig.add_subplot(projection="3d")
+        self.fig = plt.figure(figsize=(14, 7.5))
+        self.ax = self.fig.add_subplot(1, 2, 1, projection="3d")
         # axlim_clip: anything outside the view is hidden instead of spilling over the edges
         (self.trail_line,) = self.ax.plot([], [], [], color="tab:blue", lw=1.5, label="corrected path", axlim_clip=True)
         (self.live_line,) = self.ax.plot([], [], [], "--", color="tab:orange", lw=1.5,
@@ -408,6 +522,20 @@ class View:
         self.ax.set_ylabel("forward (m)")
         self.ax.set_zlabel("up (m)")
         self.ax.legend(loc="upper left", fontsize=8)
+
+        # 2D bar path: a side view, looking along the bar. With the stick's long
+        # side along the bar, that's "right" (across the stick) against "up".
+        # The x key swaps to "forward" if the stick is mounted the other way.
+        self.side = 0  # 0 = right, 1 = forward
+        self.ax2 = self.fig.add_subplot(1, 2, 2)
+        (self.trail2,) = self.ax2.plot([], [], color="tab:blue", lw=1.5, label="corrected path")
+        (self.live2,) = self.ax2.plot([], [], "--", color="tab:orange", lw=1.5, label="moving (live estimate)")
+        (self.dot2,) = self.ax2.plot([], [], "o", ms=8, color="tab:green")
+        self.ax2.set_ylabel("up (cm)")
+        self.ax2.set_aspect("equal", adjustable="box")
+        self.ax2.grid(alpha=0.3)
+        self.ax2.legend(loc="upper left", fontsize=8)
+        self.fig.subplots_adjust(left=0.02, right=0.97, top=0.92, bottom=0.14, wspace=0.12)
         self.info = self.fig.text(0.02, 0.02, "", family="monospace", fontsize=9)
         # The view is a cube of width self.size centred on self.centre. It doesn't
         # zoom out by itself: it slides along to follow the stick, and snaps back
@@ -429,6 +557,8 @@ class View:
             self.size *= 1.25
         elif event.key == "f":
             self._fit_trail()
+        elif event.key == "x":
+            self.side = 1 - self.side
 
     def _scroll(self, event):
         self.size *= 1 / 1.15 if event.button == "up" else 1.15
@@ -449,7 +579,7 @@ class View:
         pts = tr.trail()
         cur, live = tr.current_position()
         self.trail_line.set_data_3d(*(pts.T if len(pts) else ([], [], [])))
-        lp = np.array(tr.live_path) - tr.origin if live and tr.live_path else np.empty((0, 3))
+        lp = tr.live_path - tr.origin if live and len(tr.live_path) else np.empty((0, 3))
         self.live_line.set_data_3d(*(lp.T if len(lp) else ([], [], [])))
         self.dot.set_data_3d([cur[0]], [cur[1]], [cur[2]])
         self.dot.set_color("tab:orange" if live else "tab:green")
@@ -473,13 +603,25 @@ class View:
         self.ax.set_zlim(lo[2], hi[2])
         self.ax.set_box_aspect((1, 1, 1))
 
-        speed = np.linalg.norm(tr.v_hp) if live else 0.0
+        # 2D bar path (side view), in cm
+        h = self.side
+        self.trail2.set_data(pts[:, h] * 100, pts[:, 2] * 100)
+        self.live2.set_data(lp[:, h] * 100, lp[:, 2] * 100)
+        self.dot2.set_data([cur[h] * 100], [cur[2] * 100])
+        self.dot2.set_color("tab:orange" if live else "tab:green")
+        self.ax2.set_xlim(lo[h] * 100, hi[h] * 100)
+        self.ax2.set_ylim(lo[2] * 100, hi[2] * 100)
+        self.ax2.set_xlabel(("right (cm), across the stick" if h == 0 else "forward (cm), along the stick")
+                            + "   [x = swap]")
+        self.ax2.set_title("X, Y axis")
+
+        speed = np.linalg.norm(tr.v_now) if live else 0.0
         self.ax.set_title("MOVING (live estimate, corrected when it stops)" if live else "Still (corrected)",
                           color="tab:orange" if live else "tab:green")
         self.info.set_text(f"position  right {cur[0] * 100:+7.1f} cm   forward {cur[1] * 100:+7.1f} cm   "
                            f"up {cur[2] * 100:+7.1f} cm\nspeed {speed:4.2f} m/s   moves corrected: {tr.moves}"
                            f"\nkeys: z = re-zero, c = clear trail, scroll or +/- = zoom ({self.size * 100:.0f} cm wide), "
-                           f"f = fit trail")
+                           f"f = fit trail, x = swap side view")
 
 
 # ---------- Input ----------
@@ -589,7 +731,7 @@ def main():
         os.makedirs(rec_dir, exist_ok=True)
         log_name = os.path.join(rec_dir, time.strftime("imu3d_raw_%Y%m%d_%H%M%S.csv"))
         log = open(log_name, "w")
-        print(f"Reading {port}, saving to {log_name}.\nKeys: z = re-zero, c = clear trail, scroll or +/- = zoom, f = fit trail. Close the window to stop.")
+        print(f"Reading {port}, saving to {log_name}.\nKeys: z = re-zero, c = clear trail, scroll or +/- = zoom, f = fit trail, x = swap side view. Close the window to stop.")
         threading.Thread(target=serial_reader, args=(port, args.baud, lines, stop), daemon=True).start()
 
     try:
